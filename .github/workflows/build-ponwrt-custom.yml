@@ -633,6 +633,27 @@ jobs:
             echo "✅ 已移除 tailscale 前端与本体冲突的文件（保留纯 LuCI 界面）"
           fi
 
+      # [TTYD-FIX] libwebsockets 5.1.0 与 ttyd 1.7.7 事件循环不兼容（openwrt/packages#31418）
+      # 症状：ttyd "Listening on port" 后立刻 "lws_context_destroy" 退出（exit 0），网页终端连不上。
+      # 修复：lws_service(context,0) → uv_run(server->loop,UV_RUN_DEFAULT)（上游 tsl0922/ttyd#1589）。
+      # 直接改 feeds 源码，不依赖 patch 行号；幂等，找不到目标就警告跳过、不中断编译。
+      - name: Patch ttyd for libwebsockets 5.1.0
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          SRC="feeds/packages/utils/ttyd/src/server.c"
+          if [ ! -f "$SRC" ]; then
+            echo "::warning::[TTYD-FIX] 找不到 $SRC，跳过（feeds 未含 ttyd 时属正常）"
+            exit 0
+          fi
+          if grep -q 'uv_run(server->loop, UV_RUN_DEFAULT);' "$SRC"; then
+            echo "✅ [TTYD-FIX] 已是修复版，跳过"
+          elif grep -q 'lws_service(context, 0);' "$SRC"; then
+            sed -i 's/lws_service(context, 0);/uv_run(server->loop, UV_RUN_DEFAULT);/' "$SRC"
+            echo "✅ [TTYD-FIX] 已把 lws_service 换成 uv_run"
+          else
+            echo "::warning::[TTYD-FIX] 未找到目标代码行（ttyd 版本可能已变），跳过"
+          fi
+
       # 摘掉 cargo 的 --frozen/--offline：dl/cargo 缓存只增不减，
       # 上游加新依赖时缓存里没有，不留联网补救会直接编挂。--locked 保留。
       - name: Relax cargo offline flags
@@ -711,7 +732,7 @@ jobs:
           # 目的：固件自带 kernel 与 kmod 同源编译，vermagic / struct module /
           # 符号校验全部一致，避免官方 snapshot kmod 与定制内核 ABI 不匹配导致
           # insmod 失败（struct module 704 vs 1216），也让 apk add docker 依赖检查通过。
-          echo "--- [DOCKER-KMOD] 注入 Docker 缺失的内核模块（11 项）---"
+          echo "--- [DOCKER-KMOD] 注入 Docker 缺失的内核模块（12 项）---"
           cat >> .config <<'DOCKER_KMOD_EOF'
           CONFIG_PACKAGE_kmod-br-netfilter=y
           CONFIG_PACKAGE_kmod-veth=y
@@ -724,8 +745,23 @@ jobs:
           CONFIG_PACKAGE_kmod-ipt-physdev=y
           CONFIG_PACKAGE_kmod-nft-compat=y
           CONFIG_PACKAGE_kmod-ip6tables=y
+          CONFIG_PACKAGE_kmod-fs-btrfs=y
           DOCKER_KMOD_EOF
-          echo "✅ [DOCKER-KMOD] 已注入 11 项 Docker 内核模块（defconfig 后校验）"
+          # kmod-fs-btrfs 是 dockerman 依赖链 btrfs-progs → kmod-fs-btrfs 的内核层。
+          # snapshot apk 源里这个 kmod 与定制内核 ABI 不匹配（no such package），
+          # 只能编进固件；否则 apk add luci-app-dockerman 必然卡在依赖解析。
+          echo "✅ [DOCKER-KMOD] 已注入 12 项 Docker 内核模块（defconfig 后校验）"
+
+          # [NO-FLUENT] 按用户要求移除 Fluent 主题（含中文语言包），回退到默认主题。
+          # 放在 plugins-extra.config 之后，才能覆盖片段里的 =y。
+          echo "--- [NO-FLUENT] 关闭 fluent 主题 ---"
+          for p in luci-theme-fluent luci-i18n-fluent-zh-cn; do
+            sed -i "/^CONFIG_PACKAGE_${p}=y/d; /^# CONFIG_PACKAGE_${p} is not set/d" .config
+            echo "# CONFIG_PACKAGE_${p} is not set" >> .config
+          done
+          # 若机型把 fluent 设为默认主题，改回 bootstrap，避免默认主题指向被删的包
+          sed -i 's/^CONFIG_DEFAULT_luci-theme-fluent=y/CONFIG_DEFAULT_luci-theme-bootstrap=y/' .config
+          echo "✅ [NO-FLUENT] 已关闭 fluent 主题及其中文包，默认主题回退 bootstrap"
 
       - name: Apply device profile
         run: |
@@ -828,16 +864,17 @@ jobs:
           DM=""
           for p in \
             kmod-br-netfilter kmod-veth kmod-nf-nat6 kmod-nf-ipvs \
-            kmod-ipt-core kmod-ipt-nat kmod-ipt-nat6 kmod-nft-compat kmod-ip6tables; do
+            kmod-ipt-core kmod-ipt-nat kmod-ipt-nat6 kmod-nft-compat kmod-ip6tables \
+            kmod-fs-btrfs; do
             grep -q "^CONFIG_PACKAGE_${p}=y" .config || DM="$DM $p"
           done
           if [ -n "$DM" ]; then
             echo "::error::Docker 依赖内核模块在 defconfig 后未启用:$DM"
-            echo "::error::说明当前源码树/feeds 不含这些 kmod（或内核 KCONFIG 未开），刷机后 apk add docker 必失败。"
-            echo "::error::请先确认 source 分支内核是 6.18、且 package/kernel/linux/modules/netfilter.mk 含 br-netfilter 定义。"
+            echo "::error::说明当前源码树/feeds 不含这些 kmod（或内核 KCONFIG 未开），刷机后 apk add docker/dockerman 必失败。"
+            echo "::error::请先确认 source 分支内核是 6.18、且 package/kernel/linux/modules/{netfilter,fs}.mk 含对应定义。"
             exit 1
           fi
-          echo "✅ Docker 内核依赖校验通过（br-netfilter / veth / ipt-nat / ipvs 等 9 项核心）"
+          echo "✅ Docker 内核依赖校验通过（br-netfilter / veth / ipt-nat / ipvs / fs-btrfs 等 10 项核心）"
 
           # 状态插件校验：第三方包缺失时 =y 被当无效符号删掉，界面里就少菜单
           OPT_MISS=""
