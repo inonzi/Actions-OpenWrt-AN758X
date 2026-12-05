@@ -750,7 +750,15 @@ jobs:
           # kmod-fs-btrfs 是 dockerman 依赖链 btrfs-progs → kmod-fs-btrfs 的内核层。
           # snapshot apk 源里这个 kmod 与定制内核 ABI 不匹配（no such package），
           # 只能编进固件；否则 apk add luci-app-dockerman 必然卡在依赖解析。
-          echo "✅ [DOCKER-KMOD] 已注入 12 项 Docker 内核模块（defconfig 后校验）"
+          #
+          # [ADDRTYPE] dockerd 建桥接网络时硬编码注入 `iptables -m addrtype --dst-type LOCAL`。
+          # 内核 config-6.18 里 NETFILTER_XT_MATCH_ADDRTYPE 是 not set，
+          # 且 apk 源已移除 iptables-mod-extra（addrtype 用户态扩展装不到）。
+          # 必须在内核层打开：CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y（编进内核，非模块），
+          # 让 iptables-nft / nft_compat 能翻译这条规则，否则 dockerd 永远停在
+          # "Couldn't load match `addrtype`" → 网络控制器初始化失败。
+          echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y" >> .config
+          echo "✅ [DOCKER-KMOD] 已注入 12 项模块 + ADDRTYPE 内核选项（defconfig 后校验）"
 
           # [NO-FLUENT] 按用户要求移除 Fluent 主题（含中文语言包），回退到默认主题。
           # 放在 plugins-extra.config 之后，才能覆盖片段里的 =y。
@@ -874,7 +882,12 @@ jobs:
             echo "::error::请先确认 source 分支内核是 6.18、且 package/kernel/linux/modules/{netfilter,fs}.mk 含对应定义。"
             exit 1
           fi
-          echo "✅ Docker 内核依赖校验通过（br-netfilter / veth / ipt-nat / ipvs / fs-btrfs 等 10 项核心）"
+          # ADDRTYPE 是内核符号（非 package），单独校验；缺它 dockerd 网络初始化必失败
+          if ! grep -q "^CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y" .config; then
+            echo "::error::内核选项 NETFILTER_XT_MATCH_ADDRTYPE 未启用 —— dockerd 建桥接网络会报 Couldn't load match addrtype。"
+            exit 1
+          fi
+          echo "✅ Docker 内核依赖校验通过（10 项 kmod + NETFILTER_XT_MATCH_ADDRTYPE）"
 
           # 状态插件校验：第三方包缺失时 =y 被当无效符号删掉，界面里就少菜单
           OPT_MISS=""
