@@ -701,6 +701,32 @@ jobs:
             exit 1
           fi
 
+          # [DOCKER-KMOD] 只补 Docker 真正缺的内核模块（=y 编进固件）。
+          # 已核对：nf-conntrack / nf-conntrack-bridge / nf-nat / nfnetlink /
+          # nf-flow / nf-log / nf-reject / nf-socket / nf-tproxy / nft-nat /
+          # nft-bridge 等在原版 an7581.config + release.config 里已经是 =y，
+          # 无需重复写。下面 11 个才是原本 # ... is not set、Docker 需要的。
+          # 只补内核层：Docker 本体（dockerd/docker/docker-compose）不编进固件，
+          # 仍需刷机 + extroot 到 U 盘后 `apk add docker`，装在 U 盘上。
+          # 目的：固件自带 kernel 与 kmod 同源编译，vermagic / struct module /
+          # 符号校验全部一致，避免官方 snapshot kmod 与定制内核 ABI 不匹配导致
+          # insmod 失败（struct module 704 vs 1216），也让 apk add docker 依赖检查通过。
+          echo "--- [DOCKER-KMOD] 注入 Docker 缺失的内核模块（11 项）---"
+          cat >> .config <<'DOCKER_KMOD_EOF'
+          CONFIG_PACKAGE_kmod-br-netfilter=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-nf-nat6=y
+          CONFIG_PACKAGE_kmod-nf-ipvs=y
+          CONFIG_PACKAGE_kmod-ipt-core=y
+          CONFIG_PACKAGE_kmod-ipt-extra=y
+          CONFIG_PACKAGE_kmod-ipt-nat=y
+          CONFIG_PACKAGE_kmod-ipt-nat6=y
+          CONFIG_PACKAGE_kmod-ipt-physdev=y
+          CONFIG_PACKAGE_kmod-nft-compat=y
+          CONFIG_PACKAGE_kmod-ip6tables=y
+          DOCKER_KMOD_EOF
+          echo "✅ [DOCKER-KMOD] 已注入 11 项 Docker 内核模块（defconfig 后校验）"
+
       - name: Apply device profile
         run: |
           cd "$BUILD_ROOT/openwrt"
@@ -795,6 +821,23 @@ jobs:
             exit 1
           fi
           echo "✅ PON 关键包校验通过"
+
+          # [DOCKER-KMOD] 校验：这些 kmod 必须真正进了 .config，否则刷机后 apk add docker
+          # 仍会因内核依赖缺失而失败（就是之前 "缺 kmod-ipt-nat / kmod-nf-ipvs" 的坑）。
+          # defconfig 会静默剔除源码里不存在的包，所以必须逐个点名确认 =y。
+          DM=""
+          for p in \
+            kmod-br-netfilter kmod-veth kmod-nf-nat6 kmod-nf-ipvs \
+            kmod-ipt-core kmod-ipt-nat kmod-ipt-nat6 kmod-nft-compat kmod-ip6tables; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || DM="$DM $p"
+          done
+          if [ -n "$DM" ]; then
+            echo "::error::Docker 依赖内核模块在 defconfig 后未启用:$DM"
+            echo "::error::说明当前源码树/feeds 不含这些 kmod（或内核 KCONFIG 未开），刷机后 apk add docker 必失败。"
+            echo "::error::请先确认 source 分支内核是 6.18、且 package/kernel/linux/modules/netfilter.mk 含 br-netfilter 定义。"
+            exit 1
+          fi
+          echo "✅ Docker 内核依赖校验通过（br-netfilter / veth / ipt-nat / ipvs 等 9 项核心）"
 
           # 状态插件校验：第三方包缺失时 =y 被当无效符号删掉，界面里就少菜单
           OPT_MISS=""
