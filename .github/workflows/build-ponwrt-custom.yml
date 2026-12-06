@@ -7,7 +7,7 @@ env:
   SOURCE: ${{ github.event.inputs.source || 'fork' }}
   FW_AUTHOR: ${{ github.event.inputs.fw_author || 'qwe' }}
   # 空值（repository_dispatch）也按默认 fork 处理，跟 SOURCE 回退值保持一致，避免缓存 key 串味
-  REPO_URL: ${{ (github.event.inputs.source == 'fork' || github.event.inputs.source == '') && 'https://github.com/qwe-qaq/ponwrt' || 'https://github.com/pbs05/ponwrt' }}
+  REPO_URL: ${{ (github.event.inputs.source == 'fork' || github.event.inputs.source == '') && 'https://github.com/inonzi/ponwrt' || 'https://github.com/pbs05/ponwrt' }}
   FEEDS_CONF: ''
   DIY_P1_SH: diy-part1-custom.sh
   DIY_P2_SH: diy-part2.sh
@@ -25,7 +25,7 @@ env:
   RELEASE_BACKUP: ${{ github.event.inputs.release_backup == 'false' && 'false' || 'true' }}
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  REPO_BRANCH: ${{ github.event.inputs.branch || 'main' }}
+  REPO_BRANCH: ${{ github.event.inputs.branch || 'wifi/offload-fixes' }}
   SOC: ${{ github.event.inputs.soc || 'an7581' }}
   PROFILE: ${{ github.event.inputs.profile || 'fiberhome_hg5585f-ct' }}
   BUILD_SCOPE: ${{ github.event.inputs.scope || 'firmware' }}
@@ -56,9 +56,9 @@ on:
           - fork
           - pbs05/ponwrt
       branch:
-        description: 'ponwrt 源码分支（NPU/WiFi 修复在 main 分支）'
+        description: 'ponwrt 源码分支（140 最终版 WiFi offload 在 wifi/offload-fixes 分支）'
         required: true
-        default: 'main'
+        default: 'wifi/offload-fixes'
       soc:
         description: 'SoC 平台'
         required: true
@@ -602,11 +602,11 @@ jobs:
         with:
           path: /workdir/openwrt/dl
           # 按分支+周号复用同一条目；key 里用 SOURCE_SLUG，别用带 `/` 的 SOURCE
-          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-${{ steps.resolve.outputs.week }}
+          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'wifi/offload-fixes' }}-${{ steps.resolve.outputs.week }}
           # 第二条是旧格式（SOURCE 原值），只为平滑迁移，下版可删
           restore-keys: |
-            ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-
-            ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'main' }}-
+            ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'wifi/offload-fixes' }}-
+            ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'wifi/offload-fixes' }}-
 
       - name: Update & install feeds
         run: |
@@ -813,10 +813,9 @@ jobs:
           fi
           echo "✅ [DOCKER-KMOD] 已注入 12 项模块 + 内核 ADDRTYPE（改内核 config 源文件）"
 
-          # [NPU-WIFI] 补上 qwe main 分支那批 NPU/WiFi 修复需要的开关。
-          # 你的 fork 机型配置是老版（只有 airoha-en7581-npu-firmware=y），
-          # 缺 WED 内核开关和新版 98K MT7916 RX 固件包，这里统一覆盖，
-          # 不必改动机型 config 文件（传一个 workflow 就够）。
+          # [NPU-WIFI] 确保 WED 开关和 98K MT7916 NPU 固件包打开。
+          # 140 线（inonzi/ponwrt wifi/offload-fixes）已自带这些，这里做兜底覆盖，
+          # 防止机型配置把它们关掉；已是 =y 时重复写入无害。
           # 只在 AN7581 平台生效；其他 SoC 的包符号 defconfig 会自动剔除。
           echo "--- [NPU-WIFI] 注入硬件卸载开关 ---"
           if [ "${SOC}" = "an7581" ]; then
@@ -1014,7 +1013,7 @@ jobs:
             grep -q "^CONFIG_NET_MEDIATEK_WED_COMMON=y" .config || NP="$NP NET_MEDIATEK_WED_COMMON"
             grep -q "^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" .config || NP="$NP 98K_NPU_firmware"
             if [ -n "$NP" ]; then
-              echo "::warning::[NPU-WIFI] 以下开关 defconfig 后未生效:$NP —— 确认已切到 fork/main，且源码含这批补丁"
+              echo "::warning::[NPU-WIFI] 以下开关 defconfig 后未生效:$NP —— 确认源码为 inonzi/ponwrt 的 wifi/offload-fixes 分支"
             else
               echo "✅ [NPU-WIFI] WED 开关 + 98K MT7916 NPU 固件校验通过"
             fi
@@ -1465,7 +1464,7 @@ jobs:
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
-          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-${{ steps.resolve.outputs.week }}
+          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'wifi/offload-fixes' }}-${{ steps.resolve.outputs.week }}
           path: /workdir/openwrt/dl
 
       # 固件编译。并发按可用内存算（每个 cc1 约 1.5~2G），-j8 在 16G runner 上易 OOM
