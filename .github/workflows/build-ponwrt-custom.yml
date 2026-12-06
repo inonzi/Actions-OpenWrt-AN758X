@@ -622,15 +622,14 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
-          # [FIX tailscale] asvow/luci-app-tailscale 前端自带 config/init/hotplug，
-          # 与 feeds 本体 tailscale 提供同名文件，apk 安装报 "trying to overwrite" 冲突。
-          # 删掉前端这几份，配置与启动脚本用 feeds 本体的，LuCI 界面照常可用。
+          # [SWITCH tailscale] 弃用 asvow/luci-app-tailscale（2025-05 停更、与本体文件冲突），
+          # 改用 luci feed 自带的 luci-app-tailscale-community（活跃维护 + 自带简体中文）。
+          # diy-part1 仍会 clone asvow 版到 package/custom，这里整目录删除，
+          # 避免它参与编译；community 版由 feeds install 提供，无需手工拷贝。
           TS="package/custom/luci-app-tailscale"
           if [ -d "$TS" ]; then
-            rm -f "$TS/root/etc/config/tailscale" \
-                  "$TS/root/etc/init.d/tailscale" \
-                  "$TS/root/etc/hotplug.d/iface/40-tailscale"
-            echo "✅ 已移除 tailscale 前端与本体冲突的文件（保留纯 LuCI 界面）"
+            rm -rf "$TS"
+            echo "✅ 已移除 asvow tailscale 前端（改用 feed 自带 community 版）"
           fi
 
       # [TTYD-FIX] libwebsockets 5.1.0 与 ttyd 1.7.7 事件循环不兼容（openwrt/packages#31418）
@@ -777,6 +776,52 @@ jobs:
           # 若机型把 fluent 设为默认主题，改回 bootstrap，避免默认主题指向被删的包
           sed -i 's/^CONFIG_DEFAULT_luci-theme-fluent=y/CONFIG_DEFAULT_luci-theme-bootstrap=y/' .config
           echo "✅ [NO-FLUENT] 已关闭 fluent 主题及其中文包，默认主题回退 bootstrap"
+
+          # [TAILSCALCOMMUNITY] 切到 feed 自带 community 前端 + 中文包：
+          # - asvow 版包名是 luci-app-tailscale，若机型 config 里已 =y 必须显式关掉，
+          #   否则两个前端并存、rpcd / 菜单方法名冲突。
+          # - community 版在 feeds/luci 里，包名叫 luci-app-tailscale-community。
+          # - 同时补 WoL 简体中文包：装上后菜单 "Wake on LAN" 自动显示成 "网络唤醒"
+          #   （po 里 msgid "Wake on LAN" → msgstr "网络唤醒"）。
+          echo "--- [TAILSCALCOMMUNITY] 切换前端 + 中文包 ---"
+          sed -i "/^CONFIG_PACKAGE_luci-app-tailscale=y/d; /^# CONFIG_PACKAGE_luci-app-tailscale is not set/d" .config
+          echo "# CONFIG_PACKAGE_luci-app-tailscale is not set" >> .config
+          for p in luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn luci-i18n-wol-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            fi
+            echo "  ✅ ${p}=y"
+          done
+          echo "✅ [TAILSCALCOMMUNITY] community 前端 + 中文包，WoL 中文包已注入"
+
+          # [NAS-SAMBA] 网络共享（Samba 4 / SMB-CIFS）：菜单路径 admin/nas/samba4，
+          # 标题 "Network Shares" → 简体中文 "网络共享"。
+          # - luci-app-samba4 前端 LUCI_DEPENDS 里写了 +samba4-server，
+          #   选中前端会把服务端一起编进来；这里显式写 server =y 做双保险。
+          # - samba4-server 自带 /etc/config/samba4 默认配置，菜单的 uci 依赖
+          #   会自动满足，不像 dockerman 那样要手工建 config。
+          echo "--- [NAS-SAMBA] 注入网络共享（Samba 4）---"
+          for p in samba4-server luci-app-samba4 luci-i18n-samba4-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            fi
+            echo "  ✅ ${p}=y"
+          done
+          echo "✅ [NAS-SAMBA] 网络共享 + 服务端 + 简体中文包已注入"
+
+          # [FILEMANAGER] 功能版文件管理器：菜单 系统→文件管理器。
+          # - 多标签（文件管理/编辑器/设置/帮助），在线文本+Hex 编辑、拖拽上传、
+          #   批量删除、权限修改；只依赖 luci-base，后端复用 rpcd file 接口，
+          #   无独立进程/数据库，不占常驻内存。
+          # - 放弃易有云 linkease（闭源二进制 + 常驻进程 + iStore 源，装到 PonWrt 不可用）。
+          echo "--- [FILEMANAGER] 注入功能版文件管理器 ---"
+          for p in luci-app-filemanager luci-i18n-filemanager-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            fi
+            echo "  ✅ ${p}=y"
+          done
+          echo "✅ [FILEMANAGER] 文件管理器 + 简体中文包已注入"
 
       - name: Apply device profile
         run: |
@@ -1021,6 +1066,28 @@ jobs:
           if ! grep -q "^CONFIG_PACKAGE_luci-i18n-airoha-npu-zh-cn=y" .config; then
             echo "::warning::luci-i18n-airoha-npu-zh-cn 未启用（po/zh_Hans 未注入？界面将为英文）"
           fi
+
+          # [TAILSCALCOMMUNITY 校验] 前端切换 + 中文包是否真的进了 .config
+          if grep -q "^CONFIG_PACKAGE_luci-app-tailscale=y" .config; then
+            echo "::error::asvow 版 luci-app-tailscale 仍为 =y，会与 community 版冲突"
+            exit 1
+          fi
+          for p in luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn luci-i18n-wol-zh-cn; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config || echo "::warning::${p} 未进 .config（对应界面/菜单可能不显示或为英文）"
+          done
+          echo "✅ [TAILSCALCOMMUNITY] 前端切换 + 中文包校验完成"
+
+          # [NAS-SAMBA 校验] 网络共享前端 + 服务端 + 中文包
+          for p in samba4-server luci-app-samba4 luci-i18n-samba4-zh-cn; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config || echo "::warning::${p} 未进 .config（网络共享菜单可能不显示或为英文）"
+          done
+          echo "✅ [NAS-SAMBA] 网络共享校验完成"
+
+          # [FILEMANAGER 校验]
+          for p in luci-app-filemanager luci-i18n-filemanager-zh-cn; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config || echo "::warning::${p} 未进 .config（文件管理器菜单可能不显示或为英文）"
+          done
+          echo "✅ [FILEMANAGER] 文件管理器校验完成"
 
           # 加密可选包复核（只警告）：源码树里没有的包会被 defconfig 静默删掉，
           # 别让「编译成功」骗过去。
