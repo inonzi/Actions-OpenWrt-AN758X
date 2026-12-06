@@ -4,9 +4,10 @@ name: Build PonWrt (定制插件版 · 10项开关)
 
 env:
   BUILD_ROOT: /workdir
-  SOURCE: ${{ github.event.inputs.source || 'pbs05/ponwrt' }}
+  SOURCE: ${{ github.event.inputs.source || 'fork' }}
   FW_AUTHOR: ${{ github.event.inputs.fw_author || 'qwe' }}
-  REPO_URL: ${{ github.event.inputs.source == 'fork' && 'https://github.com/qwe-qaq/ponwrt' || 'https://github.com/pbs05/ponwrt' }}
+  # 空值（repository_dispatch）也按默认 fork 处理，跟 SOURCE 回退值保持一致，避免缓存 key 串味
+  REPO_URL: ${{ (github.event.inputs.source == 'fork' || github.event.inputs.source == '') && 'https://github.com/qwe-qaq/ponwrt' || 'https://github.com/pbs05/ponwrt' }}
   FEEDS_CONF: ''
   DIY_P1_SH: diy-part1-custom.sh
   DIY_P2_SH: diy-part2.sh
@@ -24,7 +25,7 @@ env:
   RELEASE_BACKUP: ${{ github.event.inputs.release_backup == 'false' && 'false' || 'true' }}
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  REPO_BRANCH: ${{ github.event.inputs.branch || 'master' }}
+  REPO_BRANCH: ${{ github.event.inputs.branch || 'main' }}
   SOC: ${{ github.event.inputs.soc || 'an7581' }}
   PROFILE: ${{ github.event.inputs.profile || 'fiberhome_hg5585f-ct' }}
   BUILD_SCOPE: ${{ github.event.inputs.scope || 'firmware' }}
@@ -49,15 +50,15 @@ on:
       source:
         description: '编译源码仓库'
         required: true
-        default: 'pbs05/ponwrt'
+        default: 'fork'
         type: choice
         options:
           - fork
           - pbs05/ponwrt
       branch:
-        description: 'ponwrt 源码分支'
+        description: 'ponwrt 源码分支（NPU/WiFi 修复在 main 分支）'
         required: true
-        default: 'master'
+        default: 'main'
       soc:
         description: 'SoC 平台'
         required: true
@@ -601,11 +602,11 @@ jobs:
         with:
           path: /workdir/openwrt/dl
           # 按分支+周号复用同一条目；key 里用 SOURCE_SLUG，别用带 `/` 的 SOURCE
-          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'master' }}-${{ steps.resolve.outputs.week }}
+          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-${{ steps.resolve.outputs.week }}
           # 第二条是旧格式（SOURCE 原值），只为平滑迁移，下版可删
           restore-keys: |
-            ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'master' }}-
-            ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'master' }}-
+            ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-
+            ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'main' }}-
 
       - name: Update & install feeds
         run: |
@@ -631,6 +632,23 @@ jobs:
             rm -rf "$TS"
             echo "✅ 已移除 asvow tailscale 前端（改用 feed 自带 community 版）"
           fi
+
+          # [SWITCH npu-status] 芯片状态页换成 Enceka v1.4.0 增强版。
+          # diy-part1 会 clone luanmuc 基础版到 package/custom/luci-app-airoha-npu，
+          # 这里整目录删除后改拉 Enceka 版。已核对通用性：
+          # - 依赖相同（luci-base + jsonfilter @TARGET_airoha），devmem/debugfs 机型配置已开；
+          # - po 主名就是 airoha-npu.po 且头部带 Language: zh_Hans，中文直接生效；
+          # - 菜单仍是 admin/status/npu，包名不变，校验照常通过；
+          # - 新增的 CPU 超频是可选功能（不落盘、重启恢复），init 脚本仅在存在
+          #   /etc/config/cpufreq 时重应用设置，本机无该文件时为空操作，不动 CPU 频率。
+          NPUDIR="package/custom/luci-app-airoha-npu"
+          rm -rf "$NPUDIR"
+          git clone --depth 1 -b main https://github.com/Enceka/luci-app-airoha-npu "$NPUDIR" 2>&1 | tail -3
+          if [ ! -f "$NPUDIR/Makefile" ]; then
+            echo "::error::Enceka 芯片状态页拉取失败，固件将没有该页面"
+            exit 1
+          fi
+          echo "✅ 芯片状态页已切换为 Enceka 增强版: $(grep -m1 '^PKG_VERSION' "$NPUDIR/Makefile" 2>/dev/null)"
 
       # [TTYD-FIX] libwebsockets 5.1.0 与 ttyd 1.7.7 事件循环不兼容（openwrt/packages#31418）
       # 症状：ttyd "Listening on port" 后立刻 "lws_context_destroy" 退出（exit 0），网页终端连不上。
@@ -765,6 +783,26 @@ jobs:
             echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y" >> "$KCFG"
           fi
           echo "✅ [DOCKER-KMOD] 已注入 12 项模块 + 内核 ADDRTYPE（改内核 config 源文件）"
+
+          # [NPU-WIFI] 补上 qwe main 分支那批 NPU/WiFi 修复需要的开关。
+          # 你的 fork 机型配置是老版（只有 airoha-en7581-npu-firmware=y），
+          # 缺 WED 内核开关和新版 98K MT7916 RX 固件包，这里统一覆盖，
+          # 不必改动机型 config 文件（传一个 workflow 就够）。
+          # 只在 AN7581 平台生效；其他 SoC 的包符号 defconfig 会自动剔除。
+          echo "--- [NPU-WIFI] 注入硬件卸载开关 ---"
+          if [ "${SOC}" = "an7581" ]; then
+            # 关掉旧固件包（qwe 新版已改 n），避免和新包冲突
+            sed -i "/^CONFIG_PACKAGE_airoha-en7581-npu-firmware=y/d; /^# CONFIG_PACKAGE_airoha-en7581-npu-firmware is not set/d" .config
+            echo "# CONFIG_PACKAGE_airoha-en7581-npu-firmware is not set" >> .config
+            # WED 内核开关（qwe 11-30 加的）
+            echo "CONFIG_NET_AIROHA_SOC_WED=y" >> .config
+            echo "CONFIG_NET_MEDIATEK_WED_COMMON=y" >> .config
+            # 新版 98K MT7916 RX NPU 固件包（qwe 11-30 加的）
+            echo "CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" >> .config
+            echo "✅ [NPU-WIFI] WED 开关 + 98K MT7916 NPU 固件已注入（SOC=an7581）"
+          else
+            echo "ℹ️ [NPU-WIFI] SOC=${SOC} 非 an7581，跳过（NPU 补丁仅 an7581 平台）"
+          fi
 
           # [NO-FLUENT] 按用户要求移除 Fluent 主题（含中文语言包），回退到默认主题。
           # 放在 plugins-extra.config 之后，才能覆盖片段里的 =y。
@@ -917,6 +955,20 @@ jobs:
             exit 1
           fi
           echo "✅ PON 关键包校验通过"
+
+          # [NPU-WIFI 校验] 只警告不阻断：WED/新固件是内核符号与新包，
+          # 若某机型 feeds 不含该包，defconfig 会剔除；编译日志能看到即可。
+          if [ "${SOC}" = "an7581" ]; then
+            NP=""
+            grep -q "^CONFIG_NET_AIROHA_SOC_WED=y" .config || NP="$NP NET_AIROHA_SOC_WED"
+            grep -q "^CONFIG_NET_MEDIATEK_WED_COMMON=y" .config || NP="$NP NET_MEDIATEK_WED_COMMON"
+            grep -q "^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" .config || NP="$NP 98K_NPU_firmware"
+            if [ -n "$NP" ]; then
+              echo "::warning::[NPU-WIFI] 以下开关 defconfig 后未生效:$NP —— 确认已切到 fork/main，且源码含这批补丁"
+            else
+              echo "✅ [NPU-WIFI] WED 开关 + 98K MT7916 NPU 固件校验通过"
+            fi
+          fi
 
           # [DOCKER-KMOD] 校验：这些 kmod 必须真正进了 .config，否则刷机后 apk add docker
           # 仍会因内核依赖缺失而失败（就是之前 "缺 kmod-ipt-nat / kmod-nf-ipvs" 的坑）。
@@ -1363,7 +1415,7 @@ jobs:
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
-          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'master' }}-${{ steps.resolve.outputs.week }}
+          key: ponwrt-dl-${{ env.SOURCE_SLUG }}-${{ github.event.inputs.branch || 'main' }}-${{ steps.resolve.outputs.week }}
           path: /workdir/openwrt/dl
 
       # 固件编译。并发按可用内存算（每个 cc1 约 1.5~2G），-j8 在 16G runner 上易 OOM
