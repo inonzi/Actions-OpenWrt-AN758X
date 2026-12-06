@@ -639,8 +639,7 @@ jobs:
           # - 依赖相同（luci-base + jsonfilter @TARGET_airoha），devmem/debugfs 机型配置已开；
           # - po 主名就是 airoha-npu.po 且头部带 Language: zh_Hans，中文直接生效；
           # - 菜单仍是 admin/status/npu，包名不变，校验照常通过；
-          # - 新增的 CPU 超频是可选功能（不落盘、重启恢复），init 脚本仅在存在
-          #   /etc/config/cpufreq 时重应用设置，本机无该文件时为空操作，不动 CPU 频率。
+          # - 新增的 CPU 超频是可选功能：用了才写配置、开机自动保留；不用则完全不碰频率。
           NPUDIR="package/custom/luci-app-airoha-npu"
           rm -rf "$NPUDIR"
           git clone --depth 1 -b main https://github.com/Enceka/luci-app-airoha-npu "$NPUDIR" 2>&1 | tail -3
