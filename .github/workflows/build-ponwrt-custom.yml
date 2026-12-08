@@ -633,21 +633,24 @@ jobs:
             echo "✅ 已移除 asvow tailscale 前端（改用 feed 自带 community 版）"
           fi
 
-          # [SWITCH npu-status] 芯片状态页换成 Enceka v1.4.0 增强版。
+          # [SWITCH npu-status] 芯片状态页换成 Enceka 增强版（CMA 池分支）。
           # diy-part1 会 clone luanmuc 基础版到 package/custom/luci-app-airoha-npu，
-          # 这里整目录删除后改拉 Enceka 版。已核对通用性：
+          # 这里整目录删除后改拉 Enceka 版。取 feature/qdma-cma-pool 分支，
+          # 与源码侧已合入的 998-14 CMA 动态池补丁配套，多一个网页池档位选择器。
+          # 已核对通用性：
           # - 依赖相同（luci-base + jsonfilter @TARGET_airoha），devmem/debugfs 机型配置已开；
           # - po 主名就是 airoha-npu.po 且头部带 Language: zh_Hans，中文直接生效；
           # - 菜单仍是 admin/status/npu，包名不变，校验照常通过；
-          # - 新增的 CPU 超频是可选功能：用了才写配置、开机自动保留；不用则完全不碰频率。
+          # - main 上的 CPU 超频/重置功能在该分支均已核对存在（Overclock/resetCpuFreq/getStatus）；
+          # - 新增 CMA 池选择器 + S15 开机钩子，读取源码侧 sysfs 接口，无源码侧补丁时也不影响原功能。
           NPUDIR="package/custom/luci-app-airoha-npu"
           rm -rf "$NPUDIR"
-          git clone --depth 1 -b main https://github.com/Enceka/luci-app-airoha-npu "$NPUDIR" 2>&1 | tail -3
+          git clone --depth 1 -b feature/qdma-cma-pool https://github.com/Enceka/luci-app-airoha-npu "$NPUDIR" 2>&1 | tail -3
           if [ ! -f "$NPUDIR/Makefile" ]; then
             echo "::error::Enceka 芯片状态页拉取失败，固件将没有该页面"
             exit 1
           fi
-          echo "✅ 芯片状态页已切换为 Enceka 增强版: $(grep -m1 '^PKG_VERSION' "$NPUDIR/Makefile" 2>/dev/null)"
+          echo "✅ 芯片状态页已切换为 Enceka 增强版(feature/qdma-cma-pool): $(grep -m1 '^PKG_VERSION' "$NPUDIR/Makefile" 2>/dev/null)"
 
       # [TTYD-FIX] libwebsockets 5.1.0 与 ttyd 1.7.7 事件循环不兼容
       #   openwrt/packages#31418 / tsl0922/ttyd#1589，FreeBSD 已实装 dbd34951bdc1。
@@ -812,21 +815,44 @@ jobs:
           fi
           echo "✅ [DOCKER-KMOD] 已注入 12 项模块 + 内核 ADDRTYPE（改内核 config 源文件）"
 
-          # [NPU-WIFI] 确保 WED 开关和 98K MT7916 NPU 固件包打开。
-          # 140 线（inonzi/ponwrt wifi/offload-fixes）已自带这些，这里做兜底覆盖，
-          # 防止机型配置把它们关掉；已是 =y 时重复写入无害。
-          # 只在 AN7581 平台生效；其他 SoC 的包符号 defconfig 会自动剔除。
-          echo "--- [NPU-WIFI] 注入硬件卸载开关 ---"
+          # [NPU-WIFI] 按机型注入正确的 NPU 固件 —— 关键：固件名必须和
+          # 设备树请求的名字对得上，否则 NPU probe 时 request_firmware 失败，
+          # 表现为「NPU 驱动不了」。
+          #
+          # 两类机型（已逐行核对 wifi/offload-fixes 分支的 dts）：
+          #  A. 带 MT7916 WiFi 的板子 —— dts 标了 airoha,npu-mt7916-rx 且指定
+          #     firmware-name = en7581_MT7916_npu_*.bin，需要 98K MT7916 固件。
+          #     → fiberhome_hg5585f-cu / -ct、znxt_zn515xg-d
+          #  B. 无 WiFi 的板子 —— dts 没有固件 overlay，NPU 驱动走默认固件名
+          #     airoha/en7581_npu_rv32.bin，即基础固件包。MD / 5382a 属此类。
+          #     → 必须保留 airoha-en7581-npu-firmware，绝不能换成 MT7916 包。
+          #
+          # WED 内核开关两类都要开（硬件卸载总开关，与具体 WiFi 芯片无关）。
+          echo "--- [NPU-WIFI] 按机型注入 NPU 固件 ---"
           if [ "${SOC}" = "an7581" ]; then
-            # 关掉旧固件包（qwe 新版已改 n），避免和新包冲突
-            sed -i "/^CONFIG_PACKAGE_airoha-en7581-npu-firmware=y/d; /^# CONFIG_PACKAGE_airoha-en7581-npu-firmware is not set/d" .config
-            echo "# CONFIG_PACKAGE_airoha-en7581-npu-firmware is not set" >> .config
-            # WED 内核开关（qwe 11-30 加的）
+            # WED 硬件卸载内核总开关：所有 an7581 机型通用
             echo "CONFIG_NET_AIROHA_SOC_WED=y" >> .config
             echo "CONFIG_NET_MEDIATEK_WED_COMMON=y" >> .config
-            # 新版 98K MT7916 RX NPU 固件包（qwe 11-30 加的）
-            echo "CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" >> .config
-            echo "✅ [NPU-WIFI] WED 开关 + 98K MT7916 NPU 固件已注入（SOC=an7581）"
+
+            case "${PROFILE}" in
+              fiberhome_hg5585f-cu|fiberhome_hg5585f-ct|znxt_zn515xg-d|bundle-an7581-4|all)
+                # A 类：MT7916 WiFi 机型（bundle/all 含这些机型，两套固件都装以覆盖全部设备）
+                sed -i "/^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y/d; /^# CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware is not set/d" .config
+                echo "CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" >> .config
+                if [ "${PROFILE}" = "bundle-an7581-4" ] || [ "${PROFILE}" = "all" ]; then
+                  echo "CONFIG_PACKAGE_airoha-en7581-npu-firmware=y" >> .config
+                fi
+                echo "✅ [NPU-WIFI] MT7916 98K 固件已注入（${PROFILE}：MT7916 WiFi 机型）"
+                ;;
+              *)
+                # B 类：无 WiFi 机型（XG-040G-MD / HG5382A 等）——保留基础 NPU 固件
+                sed -i "/^# CONFIG_PACKAGE_airoha-en7581-npu-firmware is not set/d; /^CONFIG_PACKAGE_airoha-en7581-npu-firmware=y/d" .config
+                echo "CONFIG_PACKAGE_airoha-en7581-npu-firmware=y" >> .config
+                sed -i "/^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y/d; /^# CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware is not set/d" .config
+                echo "# CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware is not set" >> .config
+                echo "✅ [NPU-WIFI] 基础 NPU 固件已保留（${PROFILE}：无 MT7916，NPU 走默认固件名）"
+                ;;
+            esac
           else
             echo "ℹ️ [NPU-WIFI] SOC=${SOC} 非 an7581，跳过（NPU 补丁仅 an7581 平台）"
           fi
@@ -892,22 +918,27 @@ jobs:
           done
           echo "✅ [FILEMANAGER] 文件管理器 + 简体中文包已注入"
 
-      # [SSH-FIX] dropbear 冷启动时序：开机那一瞬间 lan 还没就绪，实例会被跳过，
-      # 之后不会自动补一次启动，表现为「新刷机必须关掉实例再启用才能 SSH」。
-      # 这是上游 dropbear 的通病，与定制插件无关。在开机收尾（rc.local，此时网络
-      # 已就绪）补一次 restart，以后不用手点；幂等，重复编译不会叠加行。
-      - name: Fix dropbear cold-start (SSH)
+      # [SSH-FIX] PonWrt/ImmortalWrt 源码的 dropbear.config 默认写了
+      #   option _direct '1' + option DirectInterface 'lan'
+      # 这两个"都选上"时 dropbear 用 -l br-lan 绑定网桥设备，改 LAN 导致
+      # br-lan 重建时 SSH 会掉线。实测正常的组合是"接口下拉=lan，但绑定接口
+      # 复选框不勾"：即 _direct 不设(界面默认不勾) + Interface='lan'(下拉仍 lan)，
+      # 走"绑 lan 的 IP"(-p IP:22) 而非"绑网桥设备"(-l br-lan)。
+      # 编译期改这一处，刷机出厂即该组合，一劳永逸，无需开机脚本补丁。
+      - name: Fix dropbear binding - keep lan, uncheck direct (SSH)
         run: |
           cd "$BUILD_ROOT/openwrt"
-          mkdir -p files/etc
-          RC="files/etc/rc.local"
-          [ -f "$RC" ] || printf '#!/bin/sh\nexit 0\n' > "$RC"
-          grep -q '^exit 0' "$RC" || echo 'exit 0' >> "$RC"
-          sed -i '/dropbear restart/d' "$RC"
-          sed -i '/^exit 0/i /etc/init.d/dropbear restart' "$RC"
-          chmod +x "$RC"
-          echo "✅ [SSH-FIX] rc.local 已注入开机补一次 dropbear restart"
-          cat "$RC"
+          DCF="package/network/services/dropbear/files/dropbear.config"
+          if [ -f "$DCF" ]; then
+            # 删掉 _direct '1' -> "绑定接口"复选框默认不勾（LuCI Flag 默认 disabled）
+            sed -i "/option _direct /d" "$DCF"
+            # DirectInterface 'lan' 改名为 Interface 'lan' -> 下拉仍选 lan，但走绑 IP 模式
+            sed -i "s/option DirectInterface /option Interface /" "$DCF"
+            echo "✅ [SSH-FIX] 已设为: 绑定接口默认不勾 + 接口下拉=lan（Interface 模式）"
+            cat "$DCF"
+          else
+            echo "ℹ️ [SSH-FIX] 找不到 $DCF（可能源码已无默认绑定），跳过"
+          fi
 
       - name: Apply device profile
         run: |
@@ -1004,17 +1035,24 @@ jobs:
           fi
           echo "✅ PON 关键包校验通过"
 
-          # [NPU-WIFI 校验] 只警告不阻断：WED/新固件是内核符号与新包，
-          # 若某机型 feeds 不含该包，defconfig 会剔除；编译日志能看到即可。
+          # [NPU-WIFI 校验] 只警告不阻断：按机型校验对应的固件包，
+          # 无 WiFi 机型校验基础固件，MT7916 机型校验 98K 固件。
           if [ "${SOC}" = "an7581" ]; then
             NP=""
             grep -q "^CONFIG_NET_AIROHA_SOC_WED=y" .config || NP="$NP NET_AIROHA_SOC_WED"
             grep -q "^CONFIG_NET_MEDIATEK_WED_COMMON=y" .config || NP="$NP NET_MEDIATEK_WED_COMMON"
-            grep -q "^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" .config || NP="$NP 98K_NPU_firmware"
+            case "${PROFILE}" in
+              fiberhome_hg5585f-cu|fiberhome_hg5585f-ct|znxt_zn515xg-d|bundle-an7581-4|all)
+                grep -q "^CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware=y" .config || NP="$NP 98K_MT7916_firmware"
+                ;;
+              *)
+                grep -q "^CONFIG_PACKAGE_airoha-en7581-npu-firmware=y" .config || NP="$NP base_NPU_firmware"
+                ;;
+            esac
             if [ -n "$NP" ]; then
               echo "::warning::[NPU-WIFI] 以下开关 defconfig 后未生效:$NP —— 确认源码为 inonzi/ponwrt 的 wifi/offload-fixes 分支"
             else
-              echo "✅ [NPU-WIFI] WED 开关 + 98K MT7916 NPU 固件校验通过"
+              echo "✅ [NPU-WIFI] WED 开关 + 对应机型 NPU 固件校验通过"
             fi
           fi
 
@@ -1504,8 +1542,32 @@ jobs:
             # subdir.mk 把真错误折叠成 `ERROR: <子目录> failed to build.`。
             # 整棵树 -j1 / -j1 V=s 重试两遍对确定性编译错误毫无帮助，却要再烧
             # 几十分钟。直接从这行取出出错的子目录，只重跑它（V=s，几秒）。
-            FAILED_SUB=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
-              | tail -1 | sed 's/^ERROR: //; s/ failed to build$//' || true)
+            # 并行 -jN 下多个子目录会同时失败，最后一条常是下游 target/linux 症状；
+            # 真因通常是首条（package/install 或 package/xxx）。取首条定位，全列出来备查。
+            FAILED_SUBS=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
+              | sed 's/^ERROR: //; s/ failed to build$//' | awk '!seen[$0]++' || true)
+            if [ -n "$FAILED_SUBS" ]; then
+              echo "所有失败子目录（按出现顺序）:"
+              printf '  %s\n' "$FAILED_SUBS"
+            fi
+            FAILED_SUB=$(printf '%s\n' "$FAILED_SUBS" | grep -v '^$' | head -1 || true)
+            # 收集 OpenWrt 子目录 error.txt（BUILD_LOG_DIR），真错在那里
+            WLOGS="$BUILD_ROOT/openwrt/logs"
+            if [ -d "$WLOGS" ]; then
+              WLOG_DEST="$LOGDIR/openwrt-logs"
+              mkdir -p "$WLOG_DEST" 2>/dev/null || true
+              while IFS= read -r wf; do
+                [ -n "$wf" ] || continue
+                wrel="${wf#"$WLOGS"/}"
+                mkdir -p "$WLOG_DEST/$(dirname "$wrel")" 2>/dev/null || true
+                cp -f "$wf" "$WLOG_DEST/$wrel" 2>/dev/null || true
+              done <<< "$(find "$WLOGS" -name error.txt -type f 2>/dev/null || true)"
+              if [ -n "$FAILED_SUB" ] && [ -d "$WLOGS/$FAILED_SUB" ]; then
+                mkdir -p "$WLOG_DEST/$FAILED_SUB" 2>/dev/null || true
+                cp -f "$WLOGS/$FAILED_SUB/"*.txt "$WLOG_DEST/$FAILED_SUB/" 2>/dev/null || true
+              fi
+              echo "已收集 OpenWrt 子目录日志（首个失败: ${FAILED_SUB:-未知}）"
+            fi
             case "$FAILED_SUB" in
               target/linux) VERBOSE_TARGET="target/linux/install" ;;
               package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
@@ -1532,14 +1594,45 @@ jobs:
             cp -f "$LOGDIR/build.log" "$LOGDIR/failure.log" 2>/dev/null || true
 
             echo "::group::失败定位 —— 真实错误行"
-            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found" \
-              "$LOGDIR/build.log" | tail -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
-            echo "---- 最后 40 行 ----"
-            tail -40 "$LOGDIR/build.log" || true
+            echo "---- 最早 40 条错误行（真因常在这里，别只翻末尾）----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | head -40 || echo "(没匹配到 ERROR/Error 行，见下面上下文)"
+            echo "---- 最后 40 条错误行 ----"
+            grep -nE "(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big|not found|apk|Collected errors" \
+              "$LOGDIR/build.log" | tail -40 || true
+            # 子目录 compile.txt 里的根因特征（kconfig EOF / OOM / 缺文件）
+            KLOG=$(find "$GITHUB_WORKSPACE/build-logs/openwrt-logs" -name 'compile.txt' -size +0c -print 2>/dev/null | head -1 || true)
+            if [ -n "${KLOG:-}" ] && [ -f "$KLOG" ]; then
+              KROOT=$(grep -nE '(Error in reading or end of file|Restart config|No space left on device|Killed|Cannot open .*root-|undefined reference to)' \
+                        "$KLOG" | head -3 | tr -d '\r' || true)
+              if [ -n "$KROOT" ]; then
+                echo "---- 子目录日志根因特征行 ----"
+                printf '%s\n' "$KROOT"
+              fi
+              echo "---- 子目录编译日志末尾 40 行 ----"
+              tail -40 "$KLOG" | tr -d '\r' || true
+            fi
             echo "::endgroup::"
 
+            ROOTDIR="$(ls -d build_dir/target-*/root-* 2>/dev/null | head -1 || true)"
+            PKG_OUT="$(ls -d bin/packages/*/* 2>/dev/null | head -1 || true)"
+            if [ -z "$ROOTDIR" ] || [ ! -d "$ROOTDIR" ] || [ -z "$PKG_OUT" ]; then
+              echo "::error::rootfs/bin-packages 缺失：rootfs=${ROOTDIR:-无} / bin/packages=${PKG_OUT:-无}"
+              if [ "$FAILED_SUB" = "target/linux" ] || grep -qE "target/linux.*failed to build" "$LOGDIR/build.log"; then
+                echo "::error::首个失败是 target/linux（内核）—— 包阶段没开始，rootfs 缺失是下游症状。"
+                echo "::error::真错见上面的子目录日志/compile.txt，别去补跑 package/install。"
+              else
+                echo "::group::补跑 package/compile + package/install（建 rootfs，取首错）"
+                make -j1 V=s package/compile package/install > "$LOGDIR/package-install.log" 2>&1 || true
+                grep -nE -B2 -A20 "ERROR|error:|\*\*\* |unable to select|no such package|Collected errors|apk " \
+                  "$LOGDIR/package-install.log" | head -150 || true
+                tail -60 "$LOGDIR/package-install.log" || true
+                echo "::endgroup::"
+              fi
+            fi
+
             if grep -qE "target/linux.*failed to build" "$LOGDIR/build.log"; then
-              echo "::group::单独重跑 target/linux install（这一层才是真错误）"
+              echo "::group::单独重跑 target/linux install（下游层；root-airoha 缺失则真因见 package-install.log）"
               # ⚠ 不能写 `make -C target/linux install`：TOPDIR/INCLUDE_DIR 由父 make
               # 传下去，单独调用会把 include 拼成 /default-packages.mk（假错误）。
               make -j1 V=s target/linux/install > "$LOGDIR/install.log" 2>&1 || true
@@ -1562,9 +1655,18 @@ jobs:
               if [ -z "$DEVPKGS" ]; then
                 echo "tmp/.targetinfo 里没有 DEVICE_${PROFILE} 的包列表（元数据没生成？）"
               else
+                # 先收集 -pkg 减项：被抵消的包本就不装进 rootfs，不算漏选
+                REMOVED=" "
+                for p in $DEVPKGS; do
+                  case "$p" in -*) rp="${p#-}"; rp="${rp%%:*}"; REMOVED="$REMOVED $rp " ;; esac
+                done
                 MISSING=""; N=0
                 for p in $DEVPKGS; do
                   case "$p" in -*) continue ;; esac
+                  case "$p" in "~"*) p="${p#\~}" ;; esac
+                  case "$REMOVED" in
+                    *" $p "*) continue ;;   # 被 -pkg 抵消，不参与对账
+                  esac
                   p=${p%%:*}
                   N=$(( N + 1 ))
                   if ! ls bin/packages/*/*/"$p"-*.apk >/dev/null 2>&1 && \
