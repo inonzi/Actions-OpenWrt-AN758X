@@ -10,6 +10,9 @@ echo "拉取可选插件 (diy-part1.sh)"
 echo "=========================================="
 PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"
+# 本 CI 仓库根目录（脚本随 checkout 一起下来，workflow 用绝对路径调用）
+# 预编译 / 本地维护的包放在 packages/ 下，由下面 ADD_XXEASYMESH 那段拷进 package/custom。
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ---------------------------------------------------------
 # 插件开关
 # ⚠ 关掉某个开关，defconfig 会把 config 里对应的 =y 静默剔除 —— 两处必须一起改。
@@ -18,8 +21,8 @@ mkdir -p "$PKG_DIR"
 #   故只拷 luci 前端，本体一律用 feeds 的。
 # 温度不走插件：autocore 的 /sbin/tempinfo 提供（见 files/sbin/tempinfo）
 # ---------------------------------------------------------
-ADD_AIROHA_NPU=true    # luci-app-airoha-npu：Airoha SoC 状态页（NPU/CPU/Frame Engine/PPE）
-ADD_FLUENT=true        # luci-theme-fluent：Fluent 2 风格主题
+ADD_AIROHA_NPU=true # luci-app-airoha-npu：Airoha SoC 状态页（NPU/CPU/Frame Engine/PPE）
+ADD_FLUENT=false        # luci-theme-fluent：Fluent 2 风格主题
 ADD_FLUENT_LITE=false  # luci-theme-fluent-lite：轻量版（与 fluent 互斥，二选一）
 ADD_FLUENT_DASH=false  # luci-mod-fluentdashboard：可选状态概览卡片
 ADD_PASSWALL=true      # luci-app-passwall（只用 feeds 的依赖包）
@@ -39,20 +42,28 @@ ADD_LUCI_APP=true       # qwe-qaq/luci-app 仓库（monorepo）
                         #   ├─ luci-app-natmode     NAT 类型三选一（网络 → NAT 类型）
                         #   ├─ luci-app-pon-status  PON 光模块卡片（概览页「系统」下一格）
                         #   ├─ luci-app-igmpproxy    IGMP Proxy 组播代理 Web 界面
-                        #   └─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
-                        #      ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
-# 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉私有仓库」时注入 ADD_FTTR=false
-: "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★仅 HM2004-DU
-: "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）
-: "${ADD_FTTR_TOOLS:=true}" # openwrt-fttr：fttrd 控制器 + fttrctl（Rust 包）
-: "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流 FTTR_TOP.sbit
-: "${ADD_FTTR_LUCI:=true}"  # luci-app-fttr：界面包（公开 CI 生成的 package 分支）
-                            # （前三个来自 openwrt-fttr 私有仓库；界面包单独拉，见下方）
+                        #   ├─ luci-app-ledpanel    面板 LED 控制（系统 → 面板 LED）
+                        #   │  ★仅 an4475-g2 的 config =y：灯位是这块板的 PCA9555 脚位
+                        #   └─ luci-app-fttr-bootsel 开机选 FTTR 开/关（系统 → fttr状态）
+                        #      ★仅 h3c_hm2004-du 的 config =y：改写 U-Boot env 切 FIT 配置
+ADD_XXEASYMESH=true    # XxEasyMesh：预编译 aarch64 守护进程 + LuCI 界面
+                        #   源是本仓库 packages/xxeasymesh 与 packages/luci-app-xxeasymesh
+                        #   （不走 git clone：上游只发 tar.gz，没有源码仓）
+                        #   ⚠ 二进制 7.4 MiB，rootfs 会实打实变大，机型上装不下就关掉
+# 以下开关可被环境变量覆盖（: ${VAR:=默认}）；选「不拉仓库」时 workflow 注入 ADD_FTTR=false
+: "${ADD_FTTR:=true}"       # FTTR 全家桶总开关（下面的子开关都受它管）★H3C / AN4475 两平台共用
+: "${ADD_FMCS:=true}"       # h3c-fmcs：Micro-OLT FPGA 内核驱动（kmod-h3c-fmcs）★仅 HM2004-DU
+: "${ADD_FMCS_FW:=true}"    # h3c-fmcs-firmware：FPGA 比特流 FTTR_TOP.sbit ★仅 HM2004-DU
+: "${ADD_FSL:=true}"        # fiberhome-fsl：AN4475 下行 PON 的 FSL 内核驱动（kmod-fiberhome-fsl）★仅 AN4475-G2
+: "${ADD_FTTR_TOOLS:=true}" # openwrt-fttr：fttrd 控制器 + fttrctl（Rust 包）★两平台共用
+: "${ADD_FTTR_LUCI:=true}"  # luci-app-fttr：界面包（公开 CI 生成的 package 分支）★两平台共用
 
-# FTTR 四件套只对 HM2004-DU 有意义（DEPENDS 带 @(TARGET_airoha_an7581)）。
-# workflow 把 PROFILE 导出为环境变量，非 2004 机型直接跳过，不白花 clone 时间。
-# ⚠ 不能默认成 h3c_hm2004-du：warm-cache.yml 也调本脚本却不设 PROFILE、也没有
-#   私有仓库凭证，默认成 h3c 会去 clone 私有 feed 然后 "could not read Username"。
+# FTTR 后端按 PROFILE 二选一，共用同一个 openwrt-fttr feed：
+#   h3c_hm2004-du       → H3C FPGA Micro-OLT（FMCS 驱动 + 比特流）
+#   fiberhome_an4475-g2 → AN7581 SoC 内置下行 PON（FSL 独占 SPI 驱动，无 FPGA 固件）
+# workflow 把 PROFILE 导出为环境变量，其余机型直接跳过，不白花 clone 时间。
+# ⚠ 不能默认成某个机型：warm-cache.yml 也调本脚本却不设 PROFILE、也没有
+#   仓库凭证，默认拉任一平台都会白花 clone 时间甚至认证失败。
 FTTR_PROFILE="${PROFILE:-none}"
 
 clone() {  # clone <url> <dir> [branch]
@@ -72,17 +83,18 @@ clone() {  # clone <url> <dir> [branch]
   return 1
 }
 # =========================================================
-# qwe-qaq/luci-app —— monorepo，四个 LuCI 插件：
-#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy / luci-app-ledpanel
+# qwe-qaq/luci-app —— monorepo，五个 LuCI 插件：
+#   luci-app-natmode / luci-app-pon-status / luci-app-igmpproxy /
+#   luci-app-ledpanel / luci-app-fttr-bootsel
 # =========================================================
 if [ "$ADD_LUCI_APP" = "true" ]; then
   LUCI_APP_URL="https://github.com/qwe-qaq/luci-app"
   LUCI_APP_TMP="$(mktemp -d)/luci-app"
   if ! clone "$LUCI_APP_URL" "$LUCI_APP_TMP" main; then
-    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel 会被 defconfig 剔除"
+    echo "::error::qwe-qaq/luci-app 拉取失败，natmode / pon-status / igmpproxy / ledpanel / fttr-bootsel 会被 defconfig 剔除"
     exit 1
   fi
-  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel; do
+  for p in luci-app-natmode luci-app-pon-status luci-app-igmpproxy luci-app-ledpanel luci-app-fttr-bootsel; do
     if [ ! -f "$LUCI_APP_TMP/$p/Makefile" ]; then
       echo "::error::$LUCI_APP_TMP/$p/Makefile 不存在，包无法被索引"
       exit 1
@@ -95,35 +107,78 @@ if [ "$ADD_LUCI_APP" = "true" ]; then
 fi
 
 # =========================================================
-# FTTR 后端三件套 ★HM2004-DU 专属，源 qwe-qaq/openwrt-fttr（私有）
-# ⚠ 必须用裸 URL：凭证由 workflow 的 GIT_ASKPASS 注入，拼 token 会被 clone 打进日志。
-# ⚠ 该仓库是 feed 形态（根目录即包目录）。用户态 Rust 包已改名 openwrt-fttr，
-#   但源目录可能是 fttr / fttr-tools / h3c-fttr-tools，故按候选名探测后统一拷成
-#   package/custom/openwrt-fttr/，保证索引包名与 config 的 =y 对得上。
-# ⚠ h3c-fmcs 是 KernelPackage，索引里叫 kmod-h3c-fmcs（校验里由 pkgname_of 映射）。
+# XxEasyMesh —— 预编译 aarch64 包（守护进程 + LuCI 界面）
+#
+# 上游只发 xxeasymesh-<ver>-aarch64.tar.gz，没有源码仓，所以这里不 clone：
+# 解包后的内容随本仓库走（packages/xxeasymesh、packages/luci-app-xxeasymesh），
+# 整目录拷进 package/custom。目录名即包名（luci.mk 用 $(notdir $(CURDIR))），不能改名。
+# 对应 configs/*.config 里的 CONFIG_PACKAGE_xxeasymesh / luci-app-xxeasymesh =y。
 # =========================================================
-if [ "$ADD_FTTR" = "true" ] && [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
-  # 仓库与分支由 workflow 注入，本地手工跑时回退到下面的默认值
-  FTTR_FEED_URL="https://github.com/${PRIVATE_REPO:-LazuliKao/openwrt-fttr}"
-  FTTR_FEED_BRANCH="${PRIVATE_REPO_BRANCH:-main}"
+if [ "$ADD_XXEASYMESH" = "true" ]; then
+  for p in xxeasymesh luci-app-xxeasymesh; do
+    SRC="$REPO_DIR/packages/$p"
+    if [ ! -f "$SRC/Makefile" ]; then
+      echo "::error::$SRC/Makefile 不存在（仓库里没带 packages/$p？）"
+      exit 1
+    fi
+    rm -rf "$PKG_DIR/$p"
+    cp -a "$SRC" "$PKG_DIR/$p"
+    echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
+  done
+
+  # 预编译二进制是本包唯一的实体产物，缺了就是空壳包 —— 早点报错，别等镜像组装
+  if [ ! -f "$PKG_DIR/xxeasymesh/src/xxeasymeshd" ]; then
+    echo "::error::packages/xxeasymesh/src/xxeasymeshd 缺失，XxEasyMesh 装不进固件"
+    exit 1
+  fi
+  echo "   xxeasymeshd: $(du -h "$PKG_DIR/xxeasymesh/src/xxeasymeshd" | cut -f1)"
+fi
+
+# =========================================================
+# FTTR 后端 —— 按 PROFILE 二选一，源 LazuliKao/openwrt-fttr（公开仓库）
+#
+#   h3c_hm2004-du       : h3c-fmcs + h3c-fmcs-firmware + openwrt-fttr
+#   fiberhome_an4475-g2 : fiberhome-fsl + openwrt-fttr
+#
+# ⚠ 必须用裸 URL：凭证由 workflow 的 GIT_ASKPASS 注入，拼 token 会被 clone 打进日志。
+# ⚠ 该仓库是 feed 形态（根目录下每个子目录就是一个包）。用户态 Rust 包目录为
+#   fttr/，拷进 package/custom 时统一改名 openwrt-fttr，保证索引包名与 config 的 =y
+#   对得上；历史上游可能叫 fttr-tools / h3c-fttr-tools，故按候选名探测。
+# ⚠ h3c-fmcs / fiberhome-fsl 是 KernelPackage，索引里分别是
+#   kmod-h3c-fmcs / kmod-fiberhome-fsl（校验里由 pkgname_of 映射）。
+# =========================================================
+if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FTTR_PROFILE" = "fiberhome_an4475-g2" ]; }; then
+  case "$FTTR_PROFILE" in
+    h3c_hm2004-du)
+      # 仓库与分支由 workflow 注入（可指向私有镜像），本地手工跑时回退到公开仓库
+      FTTR_FEED_URL="https://github.com/${PRIVATE_REPO:-LazuliKao/openwrt-fttr}"
+      FTTR_FEED_BRANCH="${PRIVATE_REPO_BRANCH:-main}"
+      ;;
+    fiberhome_an4475-g2)
+      # AN4475 不涉及私有镜像/凭证：固定走公开仓库，避免 workflow 的
+      # PRIVATE_REPO（dispatch 触发时回退为 qwe-qaq/openwrt-fttr）把机型带偏。
+      FTTR_FEED_URL="https://github.com/${FTTR_PUBLIC_REPO:-LazuliKao/openwrt-fttr}"
+      FTTR_FEED_BRANCH="${FTTR_PUBLIC_REPO_BRANCH:-main}"
+      ;;
+  esac
   FTTR_FEED_TMP="$(mktemp -d)/openwrt-fttr"
   if ! clone "$FTTR_FEED_URL" "$FTTR_FEED_TMP" "$FTTR_FEED_BRANCH"; then
-    echo "::error::openwrt-fttr 拉取失败：${FTTR_FEED_URL} (分支 ${FTTR_FEED_BRANCH})，kmod-h3c-fmcs / openwrt-fttr / h3c-fmcs-firmware 会被 defconfig 剔除；luci-app-fttr 因依赖 +openwrt-fttr 也会被连带剔除"
-    echo "        公开仓库失败=仓库/分支名不对；私有仓库缺凭证=优先查 GitHub App（PRIVATE_SOURCE_APP_ID / PRIVATE_SOURCE_APP_PRIVATE_KEY，App 要装到该仓库且 Contents: Read-only），回退才看 Secret PRIVATE_REPO_TOKEN 是否有效（PAT 需对该仓库有 Contents 读权限）"
+    echo "::error::openwrt-fttr 拉取失败：${FTTR_FEED_URL} (分支 ${FTTR_FEED_BRANCH})"
+    echo "        ${FTTR_PROFILE} 的 FTTR 包会被 defconfig 剔除；luci-app-fttr 因依赖 +openwrt-fttr 也会被连带剔除"
+    if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+      echo "        私有仓库缺凭证=优先查 GitHub App（PRIVATE_SOURCE_APP_ID / PRIVATE_SOURCE_APP_PRIVATE_KEY，App 要装到该仓库且 Contents: Read-only），回退才看 Secret PRIVATE_REPO_TOKEN 是否有效（PAT 需对该仓库有 Contents 读权限）"
+    fi
     exit 1
   fi
 
   # openwrt-fttr 硬 include 了 feeds/packages/lang/rust/rust-package.mk，
-  # 这个文件不在的话 dump 直接失败、包静默不进索引。
-  # 与其等到 defconfig 把它剔掉才发现，不如在这里就报错退出。
+  # 这个文件不在的话 dump 直接失败、包静默不进索引。两个平台都要校验。
   if [ "$ADD_FTTR_TOOLS" = "true" ] && [ ! -f feeds/packages/lang/rust/rust-package.mk ]; then
     echo "::error::未找到 feeds/packages/lang/rust/rust-package.mk，openwrt-fttr 无法索引"
     echo "        确认 packages feed 已 update + install；或把 ADD_FTTR_TOOLS 置为 false"
     exit 1
   fi
 
-  # 用户态后端改名后源目录不稳定（fttr / fttr-tools / h3c-fttr-tools），
-  # 逐个探测；拷进 package/custom 时统一用包名 openwrt-fttr。
   FTTR_TOOLS_SRC=""
   for cand in fttr fttr-tools h3c-fttr-tools openwrt-fttr; do
     if [ -f "$FTTR_FEED_TMP/$cand/Makefile" ]; then
@@ -137,9 +192,20 @@ if [ "$ADD_FTTR" = "true" ] && [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
   fi
 
   FTTR_FEED_PKGS=""
-  [ "$ADD_FMCS" = "true" ]       && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs"
-  [ "$ADD_FTTR_TOOLS" = "true" ] && FTTR_FEED_PKGS="$FTTR_FEED_PKGS $FTTR_TOOLS_SRC"
-  [ "$ADD_FMCS_FW" = "true" ]    && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs-firmware"
+  if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+    [ "$ADD_FMCS" = "true" ]       && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs"
+    [ "$ADD_FTTR_TOOLS" = "true" ] && FTTR_FEED_PKGS="$FTTR_FEED_PKGS $FTTR_TOOLS_SRC"
+    [ "$ADD_FMCS_FW" = "true" ]    && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs-firmware"
+  else
+    # AN4475：下行 PON 由 SoC 内置 + fiberhome-fsl 驱动承担，不需要 H3C FPGA 比特流。
+    [ "$ADD_FSL" = "true" ]        && FTTR_FEED_PKGS="$FTTR_FEED_PKGS fiberhome-fsl"
+    [ "$ADD_FTTR_TOOLS" = "true" ] && FTTR_FEED_PKGS="$FTTR_FEED_PKGS $FTTR_TOOLS_SRC"
+    # 下面两个只为让 fttr/Makefile 里 +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs
+    # 这类条件依赖在 package-metadata 里能解析到包。AN4475 的 config 不写它们 =y，
+    # 不会进固件；缺了则 defconfig 可能报「依赖不存在」把整条 FTTR 剔掉。
+    [ -d "$FTTR_FEED_TMP/h3c-fmcs" ]          && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs"
+    [ -d "$FTTR_FEED_TMP/h3c-fmcs-firmware" ] && FTTR_FEED_PKGS="$FTTR_FEED_PKGS h3c-fmcs-firmware"
+  fi
 
   for p in $FTTR_FEED_PKGS; do
     if [ ! -f "$FTTR_FEED_TMP/$p/Makefile" ]; then
@@ -159,15 +225,16 @@ if [ "$ADD_FTTR" = "true" ] && [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
 fi
 
 # =========================================================
-# luci-app-fttr —— FTTR 管理界面（网络 → FTTR）★HM2004-DU 专属
+# luci-app-fttr —— FTTR 管理界面（网络 → FTTR）★H3C / AN4475 两平台共用
 # 源 LazuliKao/luci-app-fttr 的 package 分支（CI 产物，前端 JS 随包提交，
-# 编译期不联网、无 hash 失效问题）。后端仍由上面的私有 feed 提供。
+# 编译期不联网、无 hash 失效问题）。后端 openwrt-fttr 由上面的 feed 提供。
 # ⚠ 该分支 orphan + force-push（每次只 1 个 commit），必须 --depth 1 重拉。
-# ⚠ 上游 Makefile 漏了 "# call BuildPackage" 标记行。scan.mk 用文本 grep 找它
-#   决定哪些 Makefile 进 FILELIST（不展开 include），缺了就不 DUMP、不进
-#   tmp/.packageinfo，表现为「别的包全 ✅ 唯独它 ❌ 且无 dump.txt」。故下方幂等补。
+# ⚠ 上游 Makefile 漏过 "# call BuildPackage" 标记行（2026-11 版已自带）。
+#   scan.mk 用文本 grep 找它决定哪些 Makefile 进 FILELIST，缺了就不 DUMP、
+#   不进 tmp/.packageinfo。故下方保留幂等补，上游修好后自动跳过。
 # =========================================================
-if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && \
+   { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FTTR_PROFILE" = "fiberhome_an4475-g2" ]; }; then
   # 用独立变量名，不与 workflow 里指向「源码仓 main 分支」的 FTTR_LUCI_* 冲突
   FTTR_PKG_REPO="${FTTR_PKG_REPO:-LazuliKao/luci-app-fttr}"
   FTTR_PKG_BRANCH="${FTTR_PKG_BRANCH:-package}"
@@ -187,9 +254,6 @@ if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && [ "$FTTR_PROFILE
   cp -a "$FTTR_TMP" "$PKG_DIR/luci-app-fttr"
   rm -rf "$PKG_DIR/luci-app-fttr/.git"   # 别把克隆元数据带进源码树
 
-  # scan.mk 只按文本 grep 'call BuildPackage' 收录 Makefile，luci.mk 里的真实
-  # 调用不算（grep 不展开 include）。上游 CI 模板漏了这行标准注释，补回来：
-  # 注释行对 make 无害，但缺了它整个包不会被索引。上游修好后自动跳过。
   FTTR_MK="$PKG_DIR/luci-app-fttr/Makefile"
   if ! grep -qE 'call[[:space:]]+(Build/DefaultTargets|BuildPackage|BuildContainer|BuildCompose|KernelPackage)' "$FTTR_MK"; then
     printf '\n# call BuildPackage - OpenWrt buildroot signature\n' >> "$FTTR_MK"
@@ -200,36 +264,37 @@ if [ "$ADD_FTTR" = "true" ] && [ "$ADD_FTTR_LUCI" = "true" ] && [ "$FTTR_PROFILE
   rm -rf "$FTTR_TMP"
 fi
 
-
 # --- Airoha SoC 状态页（NPU 卸载 / CPU 频率 / Frame Engine / PPE 流表）---
 # 目录名决定包名（luci.mk: PKG_NAME ?= $(notdir ${CURDIR})），必须是
-# luci-app-airoha-npu，否则 config 里的符号对不上。
-# 源 luanmuc/luci-app-airoha-npu：自带 zh_Hans 翻译，无「根目录+同名子目录」坏结构。
+# luci-app-airoha-npu，否则 config 里的 CONFIG_PACKAGE_ 符号对不上。
+# 源 Enceka/luci-app-airoha-npu v1.4.0（独立维护，自带 zh_Hans / es 翻译，
+# po 主名已是 airoha-npu.po；根目录直接是包结构，无「根目录+同名子目录」坏结构）。
 if [ "$ADD_AIROHA_NPU" = "true" ]; then
-  if ! clone https://github.com/luanmuc/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" main; then
-    echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
-    exit 1
-  fi
-  # 包名校验：Makefile 必须存在，否则 buildroot 扫不到这个包
-  if [ ! -f "$PKG_DIR/luci-app-airoha-npu/Makefile" ]; then
-    echo "::error::$PKG_DIR/luci-app-airoha-npu/Makefile 不存在，包无法被索引"
-    exit 1
-  fi
-  echo "   版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-airoha-npu/Makefile" 2>/dev/null)"
-  # po 必须改名 airoha-npu.po：luci.mk 按 po 主名生成 lmo，运行时按
-  # LUCI_BASENAME(=airoha-npu) 查找，不改名则中文不生效。
-  PODIR="$PKG_DIR/luci-app-airoha-npu/po"
-  if [ -f "$PODIR/zh_Hans/luci-app-airoha-npu.po" ]; then
-    # 确保 Language 头是 zh_Hans（上游头部缺该字段时 po2lmo 可能识别异常）
-    grep -q '^"Language:' "$PODIR/zh_Hans/luci-app-airoha-npu.po" || \
-      sed -i 's/^msgstr ""$/msgstr ""\n"Language: zh_Hans\\n"/' "$PODIR/zh_Hans/luci-app-airoha-npu.po"
-    mv "$PODIR/zh_Hans/luci-app-airoha-npu.po" "$PODIR/zh_Hans/airoha-npu.po"
-    echo "✅ po 改名: luci-app-airoha-npu.po -> airoha-npu.po（luci.mk 按 LUCI_BASENAME 查找）"
-  fi
-  if [ -f "$PODIR/es/luci-app-airoha-npu.po" ]; then
-    mv "$PODIR/es/luci-app-airoha-npu.po" "$PODIR/es/airoha-npu.po"
-  fi
-  echo "   po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
+ if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" feature/qdma-cma-pool; then
+ echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
+ exit 1
+ fi
+ if [ ! -f "$PKG_DIR/luci-app-airoha-npu/Makefile" ]; then
+ echo "::error::$PKG_DIR/luci-app-airoha-npu/Makefile 不存在，包无法被索引"
+ exit 1
+ fi
+ echo " 版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/luci-app-airoha-npu/Makefile" 2>/dev/null)"
+
+ # luci.mk 按 LUCI_BASENAME(=airoha-npu) 找 lmo，主名必须是 airoha-npu.po。
+ # v1.4.0 已自带正确名字；这里只兼容上游旧版，并做存在性校验。
+ PODIR="$PKG_DIR/luci-app-airoha-npu/po"
+ for lang in zh_Hans es; do
+   [ -d "$PODIR/$lang" ] || continue
+   if [ -f "$PODIR/$lang/luci-app-airoha-npu.po" ] && \
+      [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     mv "$PODIR/$lang/luci-app-airoha-npu.po" "$PODIR/$lang/airoha-npu.po"
+     echo "✅ po 改名($lang): luci-app-airoha-npu.po -> airoha-npu.po"
+   fi
+   if [ ! -f "$PODIR/$lang/airoha-npu.po" ]; then
+     echo "::warning::$lang 缺 airoha-npu.po，该语言翻译不会生效"
+   fi
+ done
+ echo " po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
 fi
 
 # --- passwall ---
@@ -449,6 +514,7 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
       open-app-filter) echo "appfilter" ;;
       oaf)             echo "kmod-oaf" ;;
       h3c-fmcs)        echo "kmod-h3c-fmcs" ;;
+      fiberhome-fsl) echo "kmod-fiberhome-fsl" ;;
       *)               echo "$1" ;;
     esac
   }
@@ -509,6 +575,12 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_AIROHA_NPU" = "true" ] && REQUIRED="$REQUIRED luci-app-airoha-npu"
   if [ "$ADD_LUCI_APP" = "true" ]; then
     REQUIRED="$REQUIRED luci-app-natmode luci-app-pon-status luci-app-igmpproxy"
+    # fttr-bootsel 只在 HM2004-DU 的 config 里 =y（切 FIT 配置依赖 pbs05 U-Boot
+    # 的 boot_production + 双配置 itb），别的机型不装，故按 PROFILE 收口，
+    # 免得它们因这个包没进索引而误报失败。HM2004 上缺了就是没有「系统 → fttr状态」。
+    if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
+      REQUIRED="$REQUIRED luci-app-fttr-bootsel"
+    fi
   fi
 
   # 与 configs/*.config 里 =y 的包一一对应；没进索引的会被 defconfig 静默剔除。
@@ -527,23 +599,31 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_TASKPLAN"  = "true" ] && REQUIRED="$REQUIRED luci-app-taskplan"
   [ "$ADD_OAF"       = "true" ] && REQUIRED="$REQUIRED luci-app-oaf"
   true
-  if [ "$ADD_FTTR" = "true" ] && [ "$FTTR_PROFILE" = "h3c_hm2004-du" ]; then
-    # KernelPackage 生成的包名带 kmod- 前缀，索引里写的是 kmod-h3c-fmcs
-    if [ "$ADD_FMCS" = "true" ]; then
-      REQUIRED="$REQUIRED kmod-h3c-fmcs"
-    fi
-    if [ "$ADD_FMCS_FW" = "true" ]; then
-      REQUIRED="$REQUIRED h3c-fmcs-firmware"
-    fi
+  if [ "$ADD_FTTR" = "true" ] && { [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] || [ "$FTTR_PROFILE" = "fiberhome_an4475-g2" ]; }; then
+    # 两平台共用：luci-app-fttr → openwrt-fttr
     if [ "$ADD_FTTR_TOOLS" = "true" ]; then
       REQUIRED="$REQUIRED openwrt-fttr"
     fi
     if [ "$ADD_FTTR_LUCI" = "true" ]; then
       REQUIRED="$REQUIRED luci-app-fttr"
     fi
-    # luci-app-fttr → openwrt-fttr → kmod-h3c-fmcs，链条上任一节缺失，
-    # defconfig 都会静默剔掉整条 FTTR。前者多为缺 rust-package.mk，
-    # 后者受 @(TARGET_airoha_an7581) 限制。
+    case "$FTTR_PROFILE" in
+      h3c_hm2004-du)
+        if [ "$ADD_FMCS" = "true" ]; then
+          REQUIRED="$REQUIRED kmod-h3c-fmcs"
+        fi
+        if [ "$ADD_FMCS_FW" = "true" ]; then
+          REQUIRED="$REQUIRED h3c-fmcs-firmware"
+        fi
+        ;;
+      fiberhome_an4475-g2)
+        # KernelPackage 生成的包名带 kmod- 前缀
+        if [ "$ADD_FSL" = "true" ]; then
+          REQUIRED="$REQUIRED kmod-fiberhome-fsl"
+        fi
+        ;;
+    esac
+    # 依赖链上任一节缺失，defconfig 都会静默剔掉整条 FTTR。
     if [ "$ADD_FTTR_TOOLS" = "true" ] &&
        ! grep -qx "Package: openwrt-fttr" tmp/.packageinfo 2>/dev/null; then
       echo "::error::openwrt-fttr 不在包索引里（luci-app-fttr 的后端，Rust 包）"
@@ -552,11 +632,18 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
       echo "        不需要 FTTR 就把 diy-part1.sh 的 ADD_FTTR 改成 false。"
       exit 1
     fi
-    if [ "$ADD_FMCS" = "true" ] &&
+    if [ "$FTTR_PROFILE" = "h3c_hm2004-du" ] && [ "$ADD_FMCS" = "true" ] &&
        ! grep -qx "Package: kmod-h3c-fmcs" tmp/.packageinfo 2>/dev/null; then
       echo "::error::kmod-h3c-fmcs 不在包索引里（openwrt-fttr 依赖它）"
       echo "        DEPENDS 是 @(TARGET_airoha_an7581)：非该 target 时包不会进索引。"
       echo "        不需要 FTTR 就把 diy-part1.sh 的 ADD_FTTR 改成 false。"
+      exit 1
+    fi
+    if [ "$FTTR_PROFILE" = "fiberhome_an4475-g2" ] && [ "$ADD_FSL" = "true" ] &&
+       ! grep -qx "Package: kmod-fiberhome-fsl" tmp/.packageinfo 2>/dev/null; then
+      echo "::error::kmod-fiberhome-fsl 不在包索引里（AN4475 下行 PON 的 FSL 驱动）"
+      echo "        DEPENDS 是 @TARGET_airoha_an7581，且需要板级 fiberhome,an4475-fsl 节点。"
+      echo "        不需要下行 PON 控制面就把 ADD_FTTR 改成 false。"
       exit 1
     fi
   fi
@@ -573,4 +660,39 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
 else
   echo "未启用任何第三方插件"
 fi
+
+# =========================================================
+# 内核 config 补洞：Kconfig 里有、target 的 config-6.x 里没有的符号
+#
+# 症状（run 438，2026-12-07）：内核编到一半被交互式提问打断
+#   * Restart config...
+#         Airoha WED support (NET_AIROHA_SOC_WED) [N/y/?] (NEW)
+#   Error in reading or end of file.
+# 随后 subdir.mk 只打一行 `ERROR: target/linux failed to build.`，world 中断。
+# 因为 world 的顺序是 target/compile → package/compile → package/install
+# → target/install，内核这步一挂，包阶段根本没开始，rootfs 也就不存在，
+# 后面 initramfs / mksquashfs 报 "Cannot open root-airoha" 全是下游症状。
+# 同一棵树重跑有时又能过（conf 读到 EOF 后退化成默认值继续编），但 .config
+# 一变就触发内核全量重编（20 分钟起步），纯属随机税。
+#
+# ⚠ 只能写进 target 的 config-6.x：CONFIG_KERNEL_xxx 不是 Kconfig 符号，
+#   写进 .config 会被 make defconfig 丢掉。
+# ⚠ 本文件是 an7581/an7583/en7523 三个子目标一起扫，漏哪个都会犯同样的病。
+# =========================================================
+KERNEL_CONFIG_FIX="
+# CONFIG_NET_AIROHA_SOC_WED is not set
+"
+for kconf in target/linux/airoha/*/config-6.*; do
+  [ -f "$kconf" ] || continue
+  while IFS= read -r kline; do
+    [ -n "$kline" ] || continue
+    ksym=$(printf '%s' "$kline" | sed -E 's/^#?[[:space:]]*CONFIG_([A-Za-z0-9_]+).*/\1/')
+    if grep -qE "^(# )?CONFIG_${ksym}([= ]|$)" "$kconf"; then
+      continue
+    fi
+    printf '%s\n' "$kline" >> "$kconf"
+    echo "✅ $kconf 补 $ksym（Kconfig 里是 NEW，不补就会在 CI 里被 conf 追问）"
+  done <<< "$KERNEL_CONFIG_FIX"
+done
+
 echo "🎉 diy-part1.sh 执行完毕"
